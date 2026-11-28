@@ -1,0 +1,1032 @@
+<!doctype html>
+<html lang="az">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Blok Dünyası</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#14233b;font-family:system-ui,sans-serif;color:#fff}
+  canvas{position:fixed;left:0;top:0;touch-action:none}
+  #menu{position:fixed;inset:0;overflow:auto;display:flex;flex-direction:column;align-items:center;justify-content:safe center;text-align:center;background:#14233b;padding:12px}
+  h1{margin:6px}
+  p{margin:8px;line-height:1.6}
+  button{font-size:18px;padding:12px 24px;margin:5px;border:0;border-radius:12px;background:#ffcc33;color:#111}
+  #reset{background:#cbd5e1;font-size:14px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<canvas id="hud"></canvas>
+<div id="menu">
+  <h1>Blok Dünyası</h1>
+  <p>Bir əlini və ya hər ikisini arxa kameraya göstər:<br>
+  ✊ yumruqla bloka vur: vurduğun yer qırılır<br>
+  ☝️ barmağınla bas (irəli itələ və ya yerində saxla): ora blok qoyulur<br>
+  🤚 sol əlini göstər: menyu qolunda açılır, sağ barmağınla seç<br>
+  👣 yerimək: yalnız ayaq telefonu ilə</p>
+  <p id="foot"></p>
+  <button id="vr">VR eynəklə oyna</button>
+  <button id="flat">Eynəksiz yoxla</button>
+  <button id="reset">Yeni dünya yarat</button>
+  <p id="msg"></p>
+</div>
+<script>
+const SX = 128, SZ = 128, SY = 32, CH = 16, WATER = 7, VIEW = 56, EYE = 0.032;
+// Blok növləri
+const AIR = 0, GRASS = 1, DIRT = 2, STONE = 3, LOG = 4, PLANK = 5, LEAF = 6, SAND = 7, WAT = 8,
+      BRICK = 9, GLASS = 10, FARM = 11, WHEAT1 = 12, WHEAT2 = 13, GRAVEL = 14, BASE = 15;
+// [üst, yan, alt] tekstura qatları
+const TEX = [null, [0,1,2], [2,2,2], [3,3,3], [5,4,5], [6,6,6], [7,7,7], [8,8,8], [9,9,9],
+  [10,10,10], [11,11,11], [12,2,2], [13,13,13], [14,14,14], [15,15,15], [16,16,16]];
+const HARD = { 1:0.6, 2:0.5, 3:2.6, 4:1.8, 5:1.5, 6:0.25, 7:0.5, 9:2.4, 10:0.3, 11:0.5, 12:0.15, 13:0.15, 14:0.6 };
+const ITEMS = [
+  { name: 'Qılınc', tool: 'sword' }, { name: 'Balta', tool: 'axe' },
+  { name: 'Toxa', tool: 'hoe' }, { name: 'Kazma', tool: 'pick' },
+  { name: 'Torpaq', block: DIRT }, { name: 'Taxta', block: PLANK }, { name: 'Daş', block: STONE },
+  { name: 'Kərpic', block: BRICK }, { name: 'Şüşə', block: GLASS }, { name: 'Odun', block: LOG }
+];
+const VILLAGES = [[64,64], [28,30], [100,28], [30,100], [100,98]];
+const GESTURES = {
+  point: { label: '☝️ Bas' },
+  fist:  { label: '✊ Vur' }
+};
+const PICK = 0.45, HOLD = 0.9, REACH = 5.5;
+const glCanvas = document.getElementById('gl'), hudCanvas = document.getElementById('hud');
+const gl = glCanvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' });
+const g = hudCanvas.getContext('2d');
+let W = 0, H = 0, scale = 1, stereo = true, running = false, last = 0, now = 0;
+let blocks, seed = 1, edits = {}, inv = {}, wheat = 0, crops = new Map();
+let chunks = [], mobs = [], selected = 0, health = 10, hurtTime = 0, healTime = 0;
+let note = '', noteTime = 0, target = null, saveTimer = null;
+let cursor = null, samples = [], sampled = null, punchWait = 0;
+const damage = new Map();
+let press = 0, pressId = -1, view = null;
+let leftHand = null, leftSeen = -10, appeared = 0, panel = { x: 100, y: 200, a: 0 }, handWas = false;
+let pending = 0, still = 0, stillAt = null, locked = false;
+let footUntil = 0, footLinked = false;
+const player = { x: 64.5, y: 12, z: 70.5, vy: 0 };   // y: ayaq hündürlüyü
+let sensor = null, yaw0 = null, dragYaw = 0, dragPitch = -0.2;
+let tracker = null, hand = null, videoTime = -1, detectAt = 0;
+let handStatus = 'Əl tanıma yüklənir...';
+let gesture = null, candidate = null, candidateTime = 0;
+const video = document.createElement('video');
+video.muted = true; video.playsInline = true;
+
+// ---------- Təsadüfilik və relyef ----------
+function hash(x, z, s) {
+  let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(s | 0, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+function noise(x, z, s) {
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x - ix, fz = z - iz, u = fx * fx * (3 - 2 * fx), v = fz * fz * (3 - 2 * fz);
+  const a = hash(ix, iz, s), b = hash(ix + 1, iz, s), c = hash(ix, iz + 1, s), d = hash(ix + 1, iz + 1, s);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+const inside = (x, y, z) => x >= 0 && z >= 0 && y >= 0 && x < SX && z < SZ && y < SY;
+const idx = (x, y, z) => x + SX * (z + SZ * y);
+const get = (x, y, z) => inside(x, y, z) ? blocks[idx(x, y, z)] : AIR;
+const put = (x, y, z, t) => { if (inside(x, y, z)) blocks[idx(x, y, z)] = t; };
+const solid = t => t !== AIR && t !== WAT && t !== WHEAT1 && t !== WHEAT2;
+const opaque = t => solid(t) && t !== LEAF && t !== GLASS;
+const villageDist = (x, z) => Math.min(...VILLAGES.map(v => Math.hypot(x - v[0], z - v[1])));
+
+function terrainHeight(x, z) {
+  const n = noise(x / 40, z / 40, seed) * 11 + noise(x / 16, z / 16, seed + 1) * 4 + noise(x / 7, z / 7, seed + 2) * 1.5;
+  return Math.max(3, Math.min(20, Math.round(3 + n)));
+}
+
+function generate() {
+  blocks = new Uint8Array(SX * SY * SZ);
+  const heights = [];
+  const level = VILLAGES.map(v => Math.max(WATER + 2, Math.min(13, terrainHeight(v[0], v[1]))));
+  for (let x = 0; x < SX; x++) for (let z = 0; z < SZ; z++) {
+    let h = terrainHeight(x, z);
+    // Kənd ətrafında yeri hamarla
+    VILLAGES.forEach((v, i) => {
+      const k = Math.max(0, Math.min(1, (22 - Math.hypot(x - v[0], z - v[1])) / 8));
+      h = Math.round(h + (level[i] - h) * k);
+    });
+    heights[x + SX * z] = h;
+    for (let y = 0; y < h; y++)
+      put(x, y, z, y === 0 ? BASE : y < h - 3 ? STONE : h <= WATER + 1 ? SAND : y === h - 1 ? GRASS : DIRT);
+    for (let y = h; y < WATER; y++) put(x, y, z, WAT);
+  }
+  // Ağaclar
+  for (let x = 3; x < SX - 3; x += 4) for (let z = 3; z < SZ - 3; z += 4) {
+    if (hash(x, z, seed + 7) > 0.28) continue;
+    const tx = x + Math.floor(hash(x, z, seed + 8) * 3) - 1, tz = z + Math.floor(hash(x, z, seed + 9) * 3) - 1;
+    const h = heights[tx + SX * tz];
+    if (h <= WATER + 1 || villageDist(tx, tz) < 17) continue;
+    const trunk = 4 + Math.floor(hash(tx, tz, seed + 10) * 2);
+    for (let dy = trunk - 2; dy <= trunk + 1; dy++) {
+      const r = dy < trunk ? 2 : 1;
+      for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++)
+        if (Math.abs(dx) + Math.abs(dz) < r * 2) put(tx + dx, h + dy, tz + dz, LEAF);
+    }
+    for (let dy = 0; dy < trunk; dy++) put(tx, h + dy, tz, LOG);
+  }
+  VILLAGES.forEach((v, i) => buildVillage(v[0], v[1], level[i]));
+}
+
+function buildVillage(cx, cz, h) {
+  const g0 = h - 1;   // yer səthi
+  // Yollar
+  for (let d = -12; d <= 12; d++) for (let w = -1; w <= 0; w++) { put(cx + d, g0, cz + w, GRAVEL); put(cx + w, g0, cz + d, GRAVEL); }
+  // Quyu
+  for (let dx = -2; dx <= 1; dx++) for (let dz = -2; dz <= 1; dz++) {
+    const edge = dx === -2 || dx === 1 || dz === -2 || dz === 1;
+    put(cx + dx, g0, cz + dz, edge ? STONE : WAT);
+    if (edge) put(cx + dx, h, cz + dz, STONE);
+    const corner = (dx === -2 || dx === 1) && (dz === -2 || dz === 1);
+    if (corner) { put(cx + dx, h + 1, cz + dz, LOG); put(cx + dx, h + 2, cz + dz, LOG); }
+    put(cx + dx, h + 3, cz + dz, PLANK);
+  }
+  // Evlər: qapı mərkəzə baxır
+  house(cx - 10, cz - 8, h, 1); house(cx + 5, cz - 8, h, -1); house(cx - 10, cz + 4, h, 1);
+  // Əkin sahəsi
+  for (let dx = 4; dx <= 10; dx++) for (let dz = 3; dz <= 9; dz++) {
+    if (dx === 7) put(cx + dx, g0, cz + dz, WAT);
+    else { put(cx + dx, g0, cz + dz, FARM); put(cx + dx, h, cz + dz, hash(dx, dz, cx) < 0.6 ? WHEAT2 : WHEAT1); }
+  }
+}
+
+function house(x0, z0, h, face) {
+  for (let dx = 0; dx < 6; dx++) for (let dz = 0; dz < 5; dz++) {
+    put(x0 + dx, h - 1, z0 + dz, PLANK);
+    const ex = dx === 0 || dx === 5, ez = dz === 0 || dz === 4;
+    for (let dy = 0; dy < 3; dy++) {
+      let t = AIR;
+      if (ex && ez) t = LOG;
+      else if (ex || ez) t = dy === 1 && (dz === 2 || dx === 2 || dx === 3) ? GLASS : PLANK;
+      if (dx === (face > 0 ? 5 : 0) && dz === 2 && dy < 2) t = AIR;   // qapı
+      put(x0 + dx, h + dy, z0 + dz, t);
+    }
+  }
+  for (let r = 0; r < 4; r++)
+    for (let dx = -1; dx <= 6; dx++) for (let dz = -1 + r; dz <= 5 - r; dz++) put(x0 + dx, h + 3 + r, z0 + dz, BRICK);
+}
+
+// ---------- Teksturalar (kodla çəkilir) ----------
+const TILE = 64, tiles = [];
+function makeTextures() {
+  const clamp = v => Math.max(0, Math.min(255, v));
+  const tile = fn => {
+    const c = document.createElement('canvas'); c.width = c.height = TILE;
+    const cx = c.getContext('2d'), img = cx.createImageData(TILE, TILE), s = tiles.length;
+    for (let y = 0; y < TILE; y++) for (let x = 0; x < TILE; x++) {
+      const fine = hash(x, y, s) - 0.5, mid = noise(x / 8, y / 8, s + 40) - 0.5;
+      const [r, gg, b, a = 255] = fn(x, y, fine * 28 + mid * 34, s);
+      img.data.set([clamp(r), clamp(gg), clamp(b), a], (y * TILE + x) * 4);
+    }
+    cx.putImageData(img, 0, 0); tiles.push(c);
+  };
+  const flat = (r, gg, b, k = 1) => (x, y, n) => [r + n * k, gg + n * k, b + n * k];
+  const dirt = (x, y, n, s) => hash(x >> 2, y >> 2, 99) < 0.08 ? [96 + n, 72 + n, 52 + n] : [134 + n, 96 + n, 62 + n];
+  tile(flat(88, 158, 62, 1.4));                                             // 0 ot üstü
+  tile((x, y, n, s) => y < 12 + noise(x / 4, 0, 5) * 10 ? [88 + n, 152 + n, 60 + n] : dirt(x, y, n, s)); // 1
+  tile(dirt);                                                               // 2
+  tile((x, y, n) => { const c = Math.abs(noise(x / 11, y / 7, 12) - 0.5) < 0.025 ? -30 : 0; return [128 + n + c, 130 + n + c, 134 + n + c]; });
+  tile((x, y, n) => { const l = noise(x / 3, y / 24, 8) * 50 - 25; return [104 + l + n / 2, 76 + l + n / 2, 46 + l / 2]; }); // 4 qabıq
+  tile((x, y, n) => { const r = Math.hypot(x - 32, y - 32); const l = Math.sin(r * 0.9) * 14; return r > 28 ? [100 + n, 74 + n, 46] : [180 + l, 142 + l, 90 + l]; });
+  tile((x, y, n) => { const gap = y % 16 < 2 || (x + (y >> 4) * 23) % 64 < 2; const l = noise(x / 20, y / 2, 6) * 30 - 15 + (gap ? -55 : 0); return [180 + l, 138 + l, 84 + l]; });
+  tile((x, y, n) => { const hole = noise(x / 5, y / 5, 21) < 0.27; return [48 + n, 120 + n * 1.5, 40 + n, hole ? 0 : 255]; });
+  tile(flat(220, 202, 146, 0.8));                                           // 8 qum
+  tile((x, y, n) => { const w = Math.sin((x + noise(x / 9, y / 9, 3) * 30) * 0.2) * 12; return [44 + w, 108 + w, 190 + w, 175]; });
+  tile((x, y, n) => { const gap = y % 16 < 2 || (x + (y >> 4) % 2 * 16) % 32 < 2; return gap ? [196 + n, 190 + n, 180 + n] : [164 + n, 72 + n / 2, 54 + n / 2]; });
+  tile((x, y) => { const frame = x < 4 || y < 4 || x > 59 || y > 59 || x === 32 || y === 32; const shine = Math.abs(x - y - 14) < 2 && x < 30; return frame ? [120, 90, 56, 255] : shine ? [235, 250, 255, 255] : [0, 0, 0, 0]; });
+  tile((x, y, n) => { const row = x % 16 < 6 ? -28 : 0; return [108 + n + row, 74 + n + row, 46 + n + row]; }); // 12 şum
+  for (const ripe of [false, true]) tile((x, y, n) => {
+    const stem = (x + Math.floor(noise(x / 9, y / 14, 2) * 5)) % 9 < 3, top = (ripe ? 4 : 34) + hash(x / 9 | 0, 1, 4) * 12;
+    const c = ripe ? [214, 176, 62] : [96, 170, 60];
+    return [c[0] + n, c[1] + n, c[2] + n, stem && y > top ? 255 : 0];
+  });
+  tile((x, y, n) => { const p = hash(x >> 3, y >> 3, 71) * 50 - 25; return [140 + p + n / 2, 132 + p + n / 2, 120 + p + n / 2]; }); // 15 çınqıl
+  tile(flat(60, 60, 66, 1.6));                                              // 16 təməl
+  tile(flat(206, 152, 112, 0.35));                                          // 17 dəri
+  tile(flat(46, 110, 160, 0.5));                                            // 18 köynək
+  tile((x, y, n) => { const s = x < 20 ? 30 : 0; return [188 + n / 3 + s, 196 + n / 3 + s, 206 + n / 3 + s]; }); // 19 dəmir
+  tile(flat(112, 80, 44, 0.6));                                             // 20 sap
+  tile(flat(150, 70, 48, 0.5));                                             // 21 kəndli paltarı
+  tile((x, y, n) => { const eye = y > 24 && y < 33 && ((x > 12 && x < 22) || (x > 41 && x < 51)); const mouth = y > 45 && y < 49 && x > 22 && x < 42; return eye ? [40, 30, 24] : mouth ? [140, 70, 60] : [206 + n / 4, 152 + n / 4, 112 + n / 4]; });
+  tile(flat(232, 196, 90, 1));                                              // 23 saman papaq
+  tile(flat(52, 30, 78, 0.8));                                              // 24 kölgə
+  tile((x, y, n) => { const eye = y > 20 && y < 32 && ((x > 10 && x < 24) || (x > 39 && x < 53)); return eye ? [120, 255, 230] : [52 + n, 30 + n, 78 + n]; });
+}
+
+// ---------- WebGL ----------
+let program, uMVP, uFog;
+function initGL() {
+  const sh = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s));
+    return s;
+  };
+  program = gl.createProgram();
+  gl.attachShader(program, sh(gl.VERTEX_SHADER, `#version 300 es
+    layout(location=0) in vec3 p; layout(location=1) in vec3 t; layout(location=2) in float l;
+    uniform mat4 mvp; out vec3 uv; out float light; out float dist;
+    void main(){ gl_Position = mvp * vec4(p,1.0); uv = t; light = l; dist = gl_Position.w; }`));
+  gl.attachShader(program, sh(gl.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; precision highp sampler2DArray;
+    uniform sampler2DArray tex; uniform float fog; in vec3 uv; in float light; in float dist; out vec4 color;
+    void main(){
+      vec4 c = texture(tex, vec3(uv.xy, floor(uv.z+0.5)));
+      if (c.a < 0.35) discard;
+      vec3 rgb = c.rgb * light * vec3(1.06,1.02,0.96);
+      float f = fog * smoothstep(${(VIEW * 0.55).toFixed(1)}, ${VIEW.toFixed(1)}, dist);
+      color = vec4(mix(rgb, vec3(0.69,0.83,0.96), f), c.a); }`));
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  uMVP = gl.getUniformLocation(program, 'mvp'); uFog = gl.getUniformLocation(program, 'fog');
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+  gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 7, gl.RGBA8, TILE, TILE, tiles.length);
+  tiles.forEach((c, i) => gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, TILE, TILE, 1, gl.RGBA, gl.UNSIGNED_BYTE, c));
+  gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
+  if (aniso) gl.texParameterf(gl.TEXTURE_2D_ARRAY, aniso.TEXTURE_MAX_ANISOTROPY_EXT, 4);
+}
+function makeMesh(data, old) {
+  const m = old || { vao: gl.createVertexArray(), buf: gl.createBuffer() };
+  gl.bindVertexArray(m.vao); gl.bindBuffer(gl.ARRAY_BUFFER, m.buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  [[0,3,0], [1,3,12], [2,1,24]].forEach(([i, n, off]) => { gl.enableVertexAttribArray(i); gl.vertexAttribPointer(i, n, gl.FLOAT, false, 28, off); });
+  m.count = data.length / 7;
+  return m;
+}
+function drawMesh(m, mvp) {
+  if (!m.count) return;
+  gl.uniformMatrix4fv(uMVP, false, mvp); gl.bindVertexArray(m.vao); gl.drawArrays(gl.TRIANGLES, 0, m.count);
+}
+
+// Küp üzləri (xaricdən saat əqrəbinin əksinə)
+const FACES = [
+  { n: [0,1,0],  light: 1.0,  v: [[0,1,0],[0,1,1],[1,1,1],[1,1,0]] },
+  { n: [0,-1,0], light: 0.5,  v: [[0,0,0],[1,0,0],[1,0,1],[0,0,1]] },
+  { n: [1,0,0],  light: 0.8,  v: [[1,0,1],[1,0,0],[1,1,0],[1,1,1]] },
+  { n: [-1,0,0], light: 0.66, v: [[0,0,0],[0,0,1],[0,1,1],[0,1,0]] },
+  { n: [0,0,1],  light: 0.9,  v: [[0,0,1],[1,0,1],[1,1,1],[0,1,1]] },
+  { n: [0,0,-1], light: 0.6,  v: [[1,0,0],[0,0,0],[0,1,0],[1,1,0]] }
+];
+const UV = [[0,1],[1,1],[1,0],[0,0]];
+function quad(out, pts, layer, lights, flip) {
+  for (const i of flip ? [1,2,3,1,3,0] : [0,1,2,0,2,3])
+    out.push(pts[i][0], pts[i][1], pts[i][2], UV[i][0], UV[i][1], layer, lights[i]);
+}
+function buildChunk(c) {
+  const solidData = [], waterData = [];
+  for (let x = c.x; x < c.x + CH; x++) for (let z = c.z; z < c.z + CH; z++) for (let y = 0; y < SY; y++) {
+    const t = blocks[idx(x, y, z)];
+    if (!t) continue;
+    if (t === WHEAT1 || t === WHEAT2) {
+      for (const [a, b, d, e] of [[0.15,0.15,0.85,0.85], [0.15,0.85,0.85,0.15]]) {
+        const p = [[x+a,y,z+b], [x+d,y,z+e], [x+d,y+0.9,z+e], [x+a,y+0.9,z+b]];
+        quad(solidData, p, TEX[t][0], [1,1,1,1]);
+        quad(solidData, [p[1], p[0], p[3], p[2]], TEX[t][0], [1,1,1,1]);
+      }
+      continue;
+    }
+    if (t === WAT) {
+      if (get(x, y + 1, z) === AIR)
+        quad(waterData, FACES[0].v.map(v => [x + v[0], y + 0.88, z + v[2]]), 9, [1,1,1,1]);
+      continue;
+    }
+    for (let i = 0; i < 6; i++) {
+      const f = FACES[i], n = f.n, ox = x + n[0], oy = y + n[1], oz = z + n[2];
+      if (oy < 0 || ox < 0 || oz < 0 || ox >= SX || oz >= SZ) continue;
+      const o = get(ox, oy, oz);
+      if (opaque(o) || (t === GLASS && o === GLASS)) continue;
+      // Künclərdə yumşaq kölgə (ambient occlusion)
+      const axis = n[0] ? 0 : n[1] ? 1 : 2, a = (axis + 1) % 3, b = (axis + 2) % 3;
+      const ao = f.v.map(v => {
+        const p = [ox, oy, oz], q = [ox, oy, oz], r = [ox, oy, oz];
+        p[a] += v[a] * 2 - 1; q[b] += v[b] * 2 - 1; r[a] = p[a]; r[b] = q[b];
+        const s1 = opaque(get(...p)) ? 1 : 0, s2 = opaque(get(...q)) ? 1 : 0;
+        return s1 && s2 ? 0 : 3 - s1 - s2 - (opaque(get(...r)) ? 1 : 0);
+      });
+      // Üstü örtülü yerlər bir az qaranlıq
+      let shade = 1;
+      for (let k = 1; k < 6; k++) if (opaque(get(ox, oy + k, oz))) { shade = 0.74; break; }
+      const layer = TEX[t][i === 0 ? 0 : i === 1 ? 2 : 1];
+      quad(solidData, f.v.map(v => [x + v[0], y + v[1], z + v[2]]), layer,
+        ao.map(k => f.light * shade * (0.52 + 0.16 * k)), ao[0] + ao[2] < ao[1] + ao[3]);
+    }
+  }
+  c.solid = makeMesh(solidData, c.solid);
+  c.water = makeMesh(waterData, c.water);
+}
+function buildAll() {
+  const old = chunks; chunks = [];
+  for (let x = 0; x < SX; x += CH) for (let z = 0; z < SZ; z += CH) {
+    const c = old[chunks.length] || { x, z };
+    buildChunk(c); chunks.push(c);
+  }
+}
+function setBlock(x, y, z, t) {
+  if (!inside(x, y, z)) return;
+  put(x, y, z, t); edits[idx(x, y, z)] = t;
+  if (t === WHEAT1) crops.set(idx(x, y, z), now + 20); else crops.delete(idx(x, y, z));
+  for (const c of chunks)
+    if (x >= c.x - 1 && x <= c.x + CH && z >= c.z - 1 && z <= c.z + CH) buildChunk(c);
+  clearTimeout(saveTimer); saveTimer = setTimeout(save, 600);
+}
+
+// ---------- Saxlama ----------
+function save() {
+  try { localStorage.setItem('blokDunyasi2', JSON.stringify({ seed, edits, inv, wheat })); } catch (e) {}
+}
+function newWorld(fresh) {
+  let data = null;
+  if (!fresh) try { data = JSON.parse(localStorage.getItem('blokDunyasi2')); } catch (e) {}
+  seed = data ? data.seed : 1 + Math.floor(Math.random() * 100000);
+  edits = data ? data.edits : {};
+  inv = data ? data.inv : { [DIRT]: 20, [PLANK]: 30, [STONE]: 10, [BRICK]: 10, [GLASS]: 8, [LOG]: 0 };
+  wheat = data ? data.wheat : 0;
+  generate();
+  for (const k in edits) blocks[k] = edits[k];
+  crops = new Map();
+  for (let i = 0; i < blocks.length; i++) if (blocks[i] === WHEAT1) crops.set(i, now + 10 + Math.random() * 40);
+  buildAll(); respawn(); spawnMobs();
+}
+function respawn() {
+  player.x = 64.5; player.z = 71.5; player.vy = 0; health = 10;
+  player.y = groundAt(player.x, player.z, SY - 1);
+}
+
+// ---------- Hərəkət ----------
+function groundAt(x, z, from) {
+  for (let y = Math.min(SY - 1, Math.floor(from)); y >= 0; y--)
+    if (solid(get(Math.floor(x), y, Math.floor(z)))) return y + 1;
+  return 0;
+}
+const corners = (x, z, r) => [[x - r, z - r], [x + r, z - r], [x - r, z + r], [x + r, z + r]];
+function standHeight(x, z, y, r) {
+  return Math.max(...corners(x, z, r).map(c => groundAt(c[0], c[1], y + 0.05)));
+}
+function tryMove(e, x, z, r) {
+  if (x < 1 || z < 1 || x > SX - 1 || z > SZ - 1) return false;
+  const y = Math.max(e.y, standHeight(x, z, e.y, r));
+  if (y - e.y > 1.05) return false;
+  for (const [cx, cz] of corners(x, z, r))
+    for (const dy of [0.05, 0.95, 1.7]) if (solid(get(Math.floor(cx), Math.floor(y + dy), Math.floor(cz)))) return false;
+  e.x = x; e.z = z;
+  return true;
+}
+function gravity(e, dt, r) {
+  const goal = standHeight(e.x, e.z, e.y, r);
+  if (goal > e.y) { e.y = Math.min(goal, e.y + dt * 7); e.vy = 0; }
+  else { e.vy = (e.vy || 0) - 20 * dt; e.y = Math.max(goal, e.y + e.vy * dt); if (e.y === goal) e.vy = 0; }
+}
+
+// ---------- Canlılar ----------
+function spawnMobs() {
+  mobs = [];
+  VILLAGES.forEach(v => { for (let i = 0; i < 4; i++) addMob('villager', v[0] + (i % 2 ? 3 : -3) + 0.5, v[1] + (i > 1 ? 3 : -3) + 0.5, v); });
+  for (let i = 0; i < 300 && mobs.filter(m => m.type === 'shadow').length < 14; i++) {
+    const x = 4 + Math.random() * (SX - 8), z = 4 + Math.random() * (SZ - 8);
+    if (villageDist(x, z) > 22 && get(Math.floor(x), WATER - 1, Math.floor(z)) !== WAT) addMob('shadow', x, z);
+  }
+}
+function addMob(type, x, z, home) {
+  mobs.push({ type, x, z, home, y: groundAt(x, z, SY - 1), vy: 0, dir: Math.random() * 7, think: 0, hp: 5, flash: 0 });
+}
+function updateMobs(dt) {
+  for (const m of mobs) {
+    const dx = player.x - m.x, dz = player.z - m.z, d = Math.hypot(dx, dz);
+    if (d > 50) continue;
+    m.think -= dt; m.flash = Math.max(0, m.flash - dt);
+    let speed = 0.7;
+    if (m.type === 'shadow' && d < 11 && villageDist(player.x, player.z) > 15) {
+      m.dir = Math.atan2(dx, dz); speed = d > 1 ? 1.2 : 0;
+      if (d < 1.2 && Math.abs(player.y - m.y) < 1.5 && hurtTime <= 0) {
+        health--; hurtTime = 1.5; say('Kölgə vurdu!');
+        if (navigator.vibrate) navigator.vibrate(60);
+        if (health <= 0) { respawn(); say('Kəndə qayıtdın'); }
+      }
+    } else if (m.think <= 0) {
+      m.think = 2 + Math.random() * 3;
+      m.dir = Math.random() * 7; m.idle = Math.random() < 0.35;
+      if (m.home && Math.hypot(m.home[0] - m.x, m.home[1] - m.z) > 9) { m.dir = Math.atan2(m.home[0] - m.x, m.home[1] - m.z); m.idle = false; }
+    }
+    if (m.type === 'villager' && d < 3) { m.dir = Math.atan2(dx, dz); speed = 0; }
+    else if (m.idle && m.type === 'villager') speed = 0;
+    if (speed) {
+      const nx = m.x + Math.sin(m.dir) * speed * dt, nz = m.z + Math.cos(m.dir) * speed * dt;
+      if (get(Math.floor(nx), Math.floor(m.y), Math.floor(nz)) === WAT || !tryMove(m, nx, nz, 0.3)) m.think = 0;
+      m.moving = true;
+    } else m.moving = false;
+    gravity(m, dt, 0.3);
+  }
+}
+
+// Qutu modeli (canlılar, qol, alətlər)
+function box(out, x0, y0, z0, x1, y1, z1, layer, front) {
+  const lo = [x0, y0, z0], size = [x1 - x0, y1 - y0, z1 - z0];
+  FACES.forEach((f, i) => quad(out, f.v.map(v => v.map((k, a) => lo[a] + k * size[a])),
+    i === 4 && front !== undefined ? front : layer, Array(4).fill(Math.min(1, f.light + 0.05))));
+}
+const models = {};
+function buildModels() {
+  const make = (name, parts) => { const out = []; parts.forEach(p => box(out, ...p)); models[name] = makeMesh(out); };
+  make('villager', [[-0.2,0,-0.12,-0.02,0.55,0.12,20], [0.02,0,-0.12,0.2,0.55,0.12,20], [-0.27,0.55,-0.17,0.27,1.25,0.17,21],
+    [-0.38,0.65,-0.1,-0.27,1.2,0.1,21], [0.27,0.65,-0.1,0.38,1.2,0.1,21], [-0.23,1.25,-0.23,0.23,1.7,0.23,17,22],
+    [-0.4,1.66,-0.4,0.4,1.74,0.4,23], [-0.2,1.74,-0.2,0.2,1.9,0.2,23]]);
+  make('shadow', [[-0.4,0.15,-0.4,0.4,0.95,0.4,24,25], [-0.3,0,-0.3,-0.1,0.15,0.3,24], [0.1,0,-0.3,0.3,0.15,0.3,24]]);
+}
+
+// ---------- Matrislər ----------
+function mm(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+  return o;
+}
+const T = (x, y, z) => [1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1];
+const RX = t => [1,0,0,0, 0,Math.cos(t),Math.sin(t),0, 0,-Math.sin(t),Math.cos(t),0, 0,0,0,1];
+const RY = t => [Math.cos(t),0,-Math.sin(t),0, 0,1,0,0, Math.sin(t),0,Math.cos(t),0, 0,0,0,1];
+const RZ = t => [Math.cos(t),Math.sin(t),0,0, -Math.sin(t),Math.cos(t),0,0, 0,0,1,0, 0,0,0,1];
+
+const mul = (a, b) => a.map(r => [0, 1, 2].map(j => r[0]*b[0][j] + r[1]*b[1][j] + r[2]*b[2][j]));
+const rx = t => [[1,0,0],[0,Math.cos(t),-Math.sin(t)],[0,Math.sin(t),Math.cos(t)]];
+const ry = t => [[Math.cos(t),0,Math.sin(t)],[0,1,0],[-Math.sin(t),0,Math.cos(t)]];
+const rz = t => [[Math.cos(t),-Math.sin(t),0],[Math.sin(t),Math.cos(t),0],[0,0,1]];
+const rad = d => d * Math.PI / 180;
+function screenAngle() {
+  if (screen.orientation && typeof screen.orientation.angle === 'number') return screen.orientation.angle;
+  return window.orientation || 0;
+}
+function cameraMatrix() {
+  if (!sensor) return mul(ry(dragYaw), rx(dragPitch));
+  let m = mul(ry(rad(sensor.alpha)), rx(rad(sensor.beta)));
+  m = mul(m, rz(rad(-sensor.gamma)));
+  m = mul(m, rx(-Math.PI / 2));
+  m = mul(m, rz(rad(-screenAngle())));
+  if (yaw0 === null) yaw0 = Math.atan2(m[0][2], m[2][2]);
+  return mul(ry(-yaw0), m);
+}
+
+// ---------- Əl ----------
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } }
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+async function loadTracker() {
+  const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+  const { FilesetResolver, HandLandmarker } = await import(MP + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'VIDEO', numHands: 2
+  });
+  try { tracker = await make('GPU'); } catch (e) { tracker = await make('CPU'); }
+}
+function detectHand() {
+  const t = performance.now();
+  // Saniyədə ~20 dəfə kifayətdir, qrafikaya güc qalır
+  if (!tracker || video.readyState < 2 || video.currentTime === videoTime || t - detectAt < 45) return;
+  videoTime = video.currentTime; detectAt = t;
+  const result = tracker.detectForVideo(video, t);
+  assignHands(result.landmarks, result.handedness || result.handednesses || []);
+}
+// Hansı əl sol (əşya paneli), hansı sağdır (hərəkət)
+function assignHands(list, labels) {
+  let left = null, action = null;
+  if (list.length >= 2) [left, action] = list.slice(0, 2).sort((a, b) => a[9].x - b[9].x);
+  else if (list.length === 1) {
+    const h = list[0], gap = o => o ? Math.hypot(h[9].x - o[9].x, h[9].y - o[9].y) : 9;
+    // Arxa kamerada MediaPipe sol əli "Right" adlandırır
+    const isLeft = Math.min(gap(leftHand), gap(hand)) < 0.15 ? gap(leftHand) < gap(hand)
+      : !!labels[0] && labels[0][0].categoryName === 'Right' && h[9].x < 0.55;
+    if (isLeft) left = h; else action = h;
+  }
+  leftHand = left; hand = action;
+}
+function classify(h) {
+  if (!h) return null;
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const d = (a, b) => Math.hypot((h[a].x - h[b].x) * vw, (h[a].y - h[b].y) * vh);
+  const [index, middle, ring, pinky] = [8, 12, 16, 20].map(tip => d(tip, 0) > d(tip - 2, 0) * 1.15);
+  const count = index + middle + ring + pinky;
+  if (count === 0) return 'fist';
+  if (index && count === 1) return 'point';
+  return null;
+}
+
+// ---------- Oyun ----------
+const say = s => { note = s; noteTime = 2; };
+// Ekran nöqtəsindən keçən şüa
+function raycast(m, point) {
+  const w = stereo ? W / 2 : W, f = Math.min(w, H) * 0.72;
+  const v = [(point.x - w / 2) / f, -(point.y - H / 2) / f, -1], len = Math.hypot(...v);
+  const dir = m.map(r => (r[0] * v[0] + r[1] * v[1] + r[2] * v[2]) / len), eye = [player.x, player.y + 1.6, player.z];
+  const at = t => eye.map((p, i) => p + dir[i] * t);
+  // Canlılar
+  let mob = null, mobT = 4;
+  for (const o of mobs) {
+    const c = [o.x - eye[0], o.y + (o.type === 'villager' ? 1.1 : 0.6) - eye[1], o.z - eye[2]];
+    const along = c[0] * dir[0] + c[1] * dir[1] + c[2] * dir[2];
+    if (along > 0 && along < mobT && Math.hypot(...c.map((q, i) => q - dir[i] * along)) < 0.65) { mob = o; mobT = along; }
+  }
+  let prev = null;
+  for (let t = 0; t <= REACH; t += 0.02) {
+    const c = at(t).map(Math.floor), b = get(...c);
+    if (b !== AIR && b !== WAT) return mob && mobT < t ? { mob, point: at(mobT) } : { block: c, prev, type: b, point: at(t) };
+    prev = c;
+  }
+  return mob ? { mob, point: at(mobT) } : null;
+}
+
+// Barmağın ekrandakı yeri
+function handPoint(h, i = 8) {
+  const w = stereo ? W / 2 : W;
+  const map = v => Math.max(0.02, Math.min(0.98, 0.5 + (v - 0.5) * 1.5));
+  return { x: map(h[i].x) * w, y: map(h[i].y) * H };
+}
+
+// Sol qoldakı əşya xanaları (yalnız sol əl görünəndə)
+const panelVisible = () => now - leftSeen < 1.5;
+const slotSize = () => Math.min(36, H * 0.095, (stereo ? W / 2 : W) * 0.09);
+// Xanalar qolun öz koordinatlarında (qol boyu 5 sıra, 2 sütun)
+function slots() {
+  const s = slotSize();
+  return ITEMS.map((it, i) => ({ x: (i % 2 - 1) * s, y: (Math.floor(i / 2) - 2.5) * s, s }));
+}
+function toArm(c) {
+  const dx = c.x - panel.x, dy = c.y - panel.y, co = Math.cos(panel.a), si = Math.sin(panel.a);
+  return { x: dx * co + dy * si, y: dy * co - dx * si };
+}
+function slotAt(c) {
+  if (!panelVisible()) return -1;
+  const p = toArm(c);
+  return slots().findIndex(r => p.x >= r.x && p.x < r.x + r.s && p.y >= r.y && p.y < r.y + r.s);
+}
+function overPanel(c) {
+  const p = toArm(c), s = slotSize();
+  return panelVisible() && Math.abs(p.x) < s * 1.25 && Math.abs(p.y) < s * 2.8;
+}
+
+function updatePanel(dt) {
+  const s = slotSize(), touching = cursor && overPanel(cursor);
+  // Barmaq qola toxunanda menyu tərpənmir və itmir
+  if (touching) { leftSeen = now; return; }
+  if (!leftHand) return;
+  const w = stereo ? W / 2 : W, wrist = handPoint(leftHand, 0), mid = handPoint(leftHand, 9);
+  const len = Math.hypot(wrist.x - mid.x, wrist.y - mid.y) || 1;
+  const dx = (wrist.x - mid.x) / len, dy = (wrist.y - mid.y) / len;
+  // Menyu biləkdən aşağı, qolun üstündə yerləşir
+  const to = {
+    x: Math.max(s * 1.4, Math.min(w - s * 1.4, wrist.x + dx * s * 2.9)),
+    y: Math.max(s * 3, Math.min(H - s * 2.7, wrist.y + dy * s * 2.9)),
+    a: Math.max(-1, Math.min(1, Math.atan2(-dx, dy)))
+  };
+  const k = panelVisible() ? Math.min(1, dt * 8) : 1;
+  for (const key_ of ['x', 'y', 'a']) panel[key_] += (to[key_] - panel[key_]) * k;
+  leftSeen = now;
+}
+
+// Yumruq: tez hərəkət, dayandığı yerə dəyir. Barmaq: irəli itələmək
+function detectHit() {
+  if (hand === sampled) return null;
+  sampled = hand;
+  if (!hand || (gesture !== 'fist' && gesture !== 'point')) { samples = []; pending = 0; return null; }
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+  const x = hand[9].x * vw, y = hand[9].y * vh;
+  const size = Math.hypot(x - hand[0].x * vw, y - hand[0].y * vh);
+  const point = handPoint(hand, gesture === 'fist' ? 9 : 8);
+  const sample = { t: now, x, y, size, point };
+  const prev = samples[samples.length - 1];
+  samples = samples.filter(q => now - q.t < 0.28);
+  const ready = punchWait <= 0 && now - appeared > 0.35;
+  let result = null;
+  if (gesture === 'point') {
+    const from = ready && samples.find(q => size < q.size * 0.86 && Math.hypot(x - q.x, y - q.y) < q.size * 0.55);
+    if (from) result = from.point;
+  } else {
+    if (ready && !pending && samples.some(q => Math.hypot(x - q.x, y - q.y) > q.size * 0.7 || size < q.size * 0.84)) pending = now;
+    // Hərəkət yavaşıyanda zərbə yerinə çatıb
+    if (pending && prev && (Math.hypot(x - prev.x, y - prev.y) < size * 0.15 || now - pending > 0.22)) result = point;
+  }
+  samples.push(sample);
+  if (!result) return null;
+  samples = []; pending = 0; punchWait = 0.55;
+  return { type: gesture, point: result };
+}
+
+function strike(t) {
+  if (!t) return;
+  const item = ITEMS[selected];
+  if (t.mob) {
+    const m = t.mob;
+    if (m.type === 'villager') return say('Kəndli: Salam, qonaq!');
+    m.hp -= item.tool === 'sword' ? 3 : 1; m.flash = 0.2;
+    m.x += Math.sin(m.dir + Math.PI) * 0.4; m.z += Math.cos(m.dir + Math.PI) * 0.4;
+    if (m.hp <= 0) { mobs.splice(mobs.indexOf(m), 1); say('Kölgə məhv edildi!'); }
+    return;
+  }
+  const [x, y, z] = t.block, type = t.type;
+  if (item.tool === 'hoe' && (type === GRASS || type === DIRT || type === FARM) && get(x, y + 1, z) === AIR) {
+    if (type === FARM) { setBlock(x, y + 1, z, WHEAT1); say('Toxum əkildi'); }
+    else { setBlock(x, y, z, FARM); say('Torpaq şumlandı'); }
+    return;
+  }
+  if (type === BASE) return;
+  let need = Math.max(1, Math.round((HARD[type] || 1) / 0.6));
+  if ((item.tool === 'axe' && (type === LOG || type === PLANK)) ||
+      (item.tool === 'pick' && (type === STONE || type === BRICK))) need = Math.ceil(need * 0.35);
+  const id = t.block.join(), old = damage.get(id);
+  const hits = old && now - old.t < 5 ? old.n + 1 : 1;
+  damage.set(id, { n: hits, t: now });
+  if (navigator.vibrate) navigator.vibrate(25);
+  if (hits < need) return say('Zərbə ' + hits + '/' + need);
+  damage.delete(id);
+  if (type === WHEAT2) { wheat++; say('Buğda yığıldı: ' + wheat); }
+  const drop = type === GRASS || type === FARM ? DIRT : type;
+  if (ITEMS.some(i => i.block === drop)) inv[drop] = (inv[drop] || 0) + 1;
+  // Su yanındakı boşluq su ilə dolur
+  const wet = y < WATER && [[1,0],[-1,0],[0,1],[0,-1]].some(([a, b]) => get(x + a, y, z + b) === WAT);
+  setBlock(x, y, z, wet ? WAT : AIR);
+  const above = get(x, y + 1, z);
+  if (above === WHEAT1 || above === WHEAT2) setBlock(x, y + 1, z, AIR);
+}
+
+function canPlace(t) {
+  if (!t || !t.prev) return false;
+  const [x, y, z] = t.prev;
+  const hit = e => x + 1 > e.x - 0.3 && x < e.x + 0.3 && z + 1 > e.z - 0.3 && z < e.z + 0.3 && y + 1 > e.y && y < e.y + 1.8;
+  return inside(x, y, z) && !hit(player) && !mobs.some(hit);
+}
+function placeBlock(t) {
+  const item = ITEMS[selected];
+  if (!(inv[item.block] > 0)) return say(item.name + ' qurtarıb');
+  if (!canPlace(t)) return say('Bura qoymaq olmur');
+  inv[item.block]--;
+  setBlock(...t.prev, item.block);
+}
+
+// Sağ barmaq sol qoldakı əşyanı seçir
+function updateSelect(dt) {
+  const slot = cursor ? slotAt(cursor) : -1;
+  if (slot !== pressId) { pressId = slot; press = 0; }
+  if (slot < 0 || slot === selected) { press = 0; return; }
+  press += dt / PICK;
+  if (press >= 1) { press = 0; selected = slot; locked = true; say(ITEMS[slot].name + ' seçildi'); }
+}
+
+function update(dt, m) {
+  if (hand && !handWas) appeared = now;
+  handWas = !!hand;
+  const seen = classify(hand);
+  if (seen !== candidate) { candidate = seen; candidateTime = 0; }
+  candidateTime += dt;
+  if (candidate !== gesture && candidateTime >= 0.12) { gesture = candidate; samples = []; pending = 0; still = 0; stillAt = null; }
+  if (!hand) gesture = null;
+  hurtTime -= dt; noteTime -= dt; healTime += dt; punchWait -= dt;
+  if (healTime > 8) { healTime = 0; health = Math.min(10, health + 1); }
+
+  // Hədəf: barmağın ucu və ya yumruq harada görünürsə
+  if (hand && (gesture === 'point' || gesture === 'fist')) {
+    const raw = handPoint(hand, gesture === 'fist' ? 9 : 8), k = Math.min(1, dt * 16);
+    cursor = cursor ? { x: cursor.x + (raw.x - cursor.x) * k, y: cursor.y + (raw.y - cursor.y) * k } : raw;
+  } else cursor = null;
+  updatePanel(dt);
+  target = cursor && !overPanel(cursor) ? raycast(m, cursor) : null;
+
+  const action = detectHit();
+  if (action && !overPanel(action.point)) {
+    const t = raycast(m, action.point);
+    if (action.type === 'fist') strike(t);
+    else if (ITEMS[selected].block) { placeBlock(t); locked = true; still = 0; stillAt = cursor && { ...cursor }; }
+    else say('Əvvəlcə qolundan blok seç');
+  }
+  // Barmağı bir yerdə saxlamaq da basmaq sayılır
+  if (gesture === 'point' && cursor) {
+    if (!stillAt || Math.hypot(cursor.x - stillAt.x, cursor.y - stillAt.y) > 22) { stillAt = { ...cursor }; still = 0; locked = false; }
+    else if (!locked && ITEMS[selected].block && target && canPlace(target)) {
+      still += dt / HOLD;
+      if (still >= 1) { placeBlock(target); locked = true; still = 0; }
+    } else still = 0;
+  } else { still = 0; locked = false; stillAt = null; }
+  updateSelect(dt);
+  if (now < footUntil) {
+    const fx = -m[0][2], fz = -m[2][2], len = Math.hypot(fx, fz);
+    if (len > 0.1) {
+      const speed = get(Math.floor(player.x), Math.floor(player.y), Math.floor(player.z)) === WAT ? 1.7 : 3.2;
+      tryMove(player, player.x + fx / len * speed * dt, player.z, 0.28);
+      tryMove(player, player.x, player.z + fz / len * speed * dt, 0.28);
+    }
+  }
+  gravity(player, dt, 0.28);
+  for (const [i, time] of crops) if (now >= time) {
+    crops.delete(i);
+    if (blocks[i] === WHEAT1) setBlock(i % SX, Math.floor(i / (SX * SZ)), Math.floor(i / SX) % SZ, WHEAT2);
+  }
+  updateMobs(dt);
+}
+
+// ---------- Ayaq telefonu ----------
+function footCode() {
+  try {
+    let c = localStorage.getItem('ayaqKodu');
+    if (!c) { c = String(100000 + Math.floor(Math.random() * 900000)); localStorage.setItem('ayaqKodu', c); }
+    return c;
+  } catch (e) { return String(100000 + Math.floor(Math.random() * 900000)); }
+}
+const code = footCode();
+function onFoot(data) { if (data === 'step') footUntil = now + 1.1; }
+function footText(s) { document.getElementById('foot').textContent = s; }
+function listenFeet() {
+  footText('Ayaq telefonu üçün kod hazırlanır...');
+  const script = document.createElement('script');
+  script.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+  script.onerror = () => footText('Ayaq telefonu əlaqəsi yüklənmədi');
+  script.onload = () => {
+    const open = () => {
+      const peer = new Peer('blokdunyasi-' + code);
+      peer.on('open', () => footText('Ayaq telefonu kodu: ' + code));
+      peer.on('connection', c => {
+        c.on('open', () => { footLinked = true; footText('Ayaq telefonu qoşuldu ✔'); say('Ayaq telefonu qoşuldu'); });
+        c.on('data', onFoot);
+        c.on('close', () => { footLinked = false; footText('Ayaq telefonu kodu: ' + code); });
+      });
+      peer.on('disconnected', () => { if (!peer.destroyed) peer.reconnect(); });
+      peer.on('error', () => { if (peer.destroyed) setTimeout(open, 4000); });
+    };
+    open();
+  };
+  document.head.appendChild(script);
+}
+
+// ---------- Çəkiliş ----------
+function render(m) {
+  view = m;
+  gl.enable(gl.SCISSOR_TEST);
+  const eyes = stereo ? [[0, W / 2, -EYE], [W / 2, W / 2, EYE]] : [[0, W, 0]];
+  const fwd = [-m[0][2], -m[1][2], -m[2][2]], eyeY = player.y + 1.6;
+  const near = chunks.filter(c => {
+    const dx = c.x + CH / 2 - player.x, dz = c.z + CH / 2 - player.z, d = Math.hypot(dx, dz);
+    return d < VIEW + 12 && (d < 20 || (dx * fwd[0] + dz * fwd[2]) / d > -0.3 - Math.abs(fwd[1]));
+  });
+  for (const [x, w, off] of eyes) {
+    const px = Math.round(x * scale), pw = Math.round(w * scale);
+    gl.viewport(px, 0, pw, glCanvas.height); gl.scissor(px, 0, pw, glCanvas.height);
+    gl.clearColor(0.69, 0.83, 0.96, 1); gl.depthMask(true); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const f = Math.min(w, H) * 0.72, n = 0.05, far = 140;
+    const P = [2 * f / w,0,0,0, 0,2 * f / H,0,0, 0,0,(far + n) / (n - far),-1, 0,0,2 * far * n / (n - far),0];
+    const p = [player.x, eyeY, player.z];
+    const t = [0, 1, 2].map(i => -(m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2]));
+    const V = [m[0][0],m[0][1],m[0][2],0, m[1][0],m[1][1],m[1][2],0, m[2][0],m[2][1],m[2][2],0, t[0] - off,t[1],t[2],1];
+    const PV = mm(P, V);
+    gl.enable(gl.DEPTH_TEST); gl.enable(gl.CULL_FACE); gl.disable(gl.BLEND); gl.uniform1f(uFog, 1);
+    for (const c of near) drawMesh(c.solid, PV);
+    for (const o of mobs) {
+      if (Math.hypot(o.x - player.x, o.z - player.z) > VIEW || o.flash > 0.1) continue;
+      const bob = o.type === 'shadow' ? Math.sin(now * 4 + o.x) * 0.08 + 0.08 : o.moving ? Math.abs(Math.sin(now * 8)) * 0.05 : 0;
+      drawMesh(models[o.type], mm(PV, mm(T(o.x, o.y + bob, o.z), RY(o.dir))));
+    }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); gl.disable(gl.CULL_FACE);
+    for (const c of near) drawMesh(c.water, PV);
+  }
+  g.clearRect(0, 0, W, H);
+  for (const [x, w, off] of eyes) drawHud(x, w, off);
+  if (stereo) { g.fillStyle = '#000'; g.fillRect(W / 2 - 1, 0, 2, H); }
+}
+
+function text(s, x, y, size, color = '#fff') {
+  g.font = 'bold ' + size + 'px system-ui';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineWidth = 3; g.strokeStyle = 'rgba(0,0,0,.75)'; g.strokeText(s, x, y);
+  g.fillStyle = color; g.fillText(s, x, y);
+}
+function icon(item, x, y, s) {
+  if (item.block) return g.drawImage(tiles[TEX[item.block][1]], x + s * 0.18, y + s * 0.18, s * 0.64, s * 0.64);
+  g.save(); g.translate(x + s / 2, y + s / 2); g.rotate(0.75); g.scale(s / 30, s / 30);
+  g.fillStyle = '#8a6236'; g.fillRect(-1.5, item.tool === 'sword' ? 5 : -9, 3, item.tool === 'sword' ? 7 : 21);
+  g.fillStyle = '#e4ebf2';
+  if (item.tool === 'sword') { g.fillRect(-2.5, -12, 5, 17); g.fillStyle = '#8a6236'; g.fillRect(-6, 4, 12, 2.5); }
+  if (item.tool === 'axe') g.fillRect(-9, -10, 9, 8);
+  if (item.tool === 'hoe') { g.fillRect(-9, -10, 11, 3); g.fillRect(-9, -8, 3, 5); }
+  if (item.tool === 'pick') { g.fillRect(-9, -10, 18, 3); g.fillRect(-10, -8, 3, 4); g.fillRect(7, -8, 3, 4); }
+  g.restore();
+}
+// Dünya nöqtəsinin bu gözdəki yeri
+function project(p, x, w, off) {
+  const m = view, d = [p[0] - player.x, p[1] - player.y - 1.6, p[2] - player.z];
+  const v = [0, 1, 2].map(i => m[0][i] * d[0] + m[1][i] * d[1] + m[2][i] * d[2]);
+  if (v[2] > -0.05) return null;
+  const f = Math.min(w, H) * 0.72;
+  return [x + w / 2 + f * (v[0] - off) / -v[2], H / 2 - f * v[1] / -v[2]];
+}
+function wireCube(c, x, w, off, color, next) {
+  // next verilibsə, yalnız baxılan üz çəkilir
+  const axis = next ? c.findIndex((v, i) => next[i] !== v) : -1;
+  const onFace = n => axis < 0 || (n >> axis & 1) === (next[axis] > c[axis] ? 1 : 0);
+  g.strokeStyle = color; g.lineWidth = 2; g.beginPath();
+  for (let a = 0; a < 8; a++) for (const bit of [1, 2, 4]) {
+    if (a & bit || !onFace(a) || !onFace(a | bit)) continue;
+    const p = n => project([c[0] + (n & 1), c[1] + (n >> 1 & 1), c[2] + (n >> 2 & 1)], x, w, off);
+    const from = p(a), to = p(a | bit);
+    if (from && to) { g.moveTo(...from); g.lineTo(...to); }
+  }
+  g.stroke();
+}
+// Düzbucaqlı paralelepiped formasında qol: ucu "end" ekran nöqtəsinə çatır
+function drawBoxArm(x, w, off, end) {
+  const f = Math.min(w, H) * 0.72, cx = x + w / 2;
+  const add = (a, b, k = 1) => [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+  const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const unit = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+  const mono = Math.min(stereo ? W / 2 : W, H) * 0.72, mw = stereo ? W / 2 : W;
+  const tip = [(end.x - mw / 2) / mono * 0.95, -(end.y - H / 2) / mono * 0.95, -0.95];
+  const root = [0.5 * mw / mono, -0.62, -0.5];
+  const u = unit(add(tip, root, -1)), r = unit(cross(u, [0.25, 0.35, 1])), v = cross(r, u), half = 0.065;
+  const project_ = p => [cx + f * (p[0] - off) / -p[2], H / 2 - f * p[1] / -p[2]];
+  const faces = [];
+  const addFace = (pts, normal, rgb) => {
+    const mid = pts.reduce((a, p) => add(a, p, 0.25), [0, 0, 0]), eye = [mid[0] - off, mid[1], mid[2]];
+    if (normal[0] * eye[0] + normal[1] * eye[1] + normal[2] * eye[2] >= 0) return;   // arxa üz görünmür
+    const light = 0.72 + 0.28 * Math.max(0, normal[1] * 0.7 + normal[2] * 0.5 - normal[0] * 0.3);
+    faces.push({ pts, d: Math.hypot(...eye), color: 'rgb(' + rgb.map(c => Math.round(c * light)).join() + ')' });
+  };
+  // Qol: əvvəl köynək, sonra dəri
+  const wrist = add(root, add(tip, root, -1), 0.52);
+  for (const [from, to, rgb, wide] of [[root, wrist, [52, 128, 150], 1.08], [wrist, tip, [222, 166, 124], 1]]) {
+    const corner = (c, i) => add(add(c, r, (i === 1 || i === 2 ? 1 : -1) * half * wide), v, (i > 1 ? 1 : -1) * half * wide);
+    const sides = [v.map(q => -q), r, v, r.map(q => -q)];
+    for (let i = 0; i < 4; i++) { const j = (i + 1) % 4; addFace([corner(from, i), corner(from, j), corner(to, j), corner(to, i)], sides[i], rgb); }
+    addFace([0, 1, 2, 3].map(i => corner(to, i)), u, rgb);
+    addFace([0, 1, 2, 3].map(i => corner(from, i)), u.map(q => -q), rgb);
+  }
+  faces.sort((a, b) => b.d - a.d);
+  g.lineJoin = 'round'; g.lineWidth = 1.5;
+  for (const face of faces) {
+    g.beginPath(); face.pts.forEach((p, i) => i ? g.lineTo(...project_(p)) : g.moveTo(...project_(p))); g.closePath();
+    g.fillStyle = face.color; g.fill(); g.strokeStyle = 'rgba(0,0,0,.35)'; g.stroke();
+  }
+  return project_(tip);
+}
+// Əldəki blok üç üzü ilə
+function drawCube(cx, cy, r, type) {
+  const face = (layer, o, u, v, dark) => {
+    g.save(); g.transform(u[0] / TILE, u[1] / TILE, v[0] / TILE, v[1] / TILE, o[0], o[1]);
+    g.drawImage(tiles[layer], 0, 0);
+    g.fillStyle = 'rgba(0,0,0,' + dark + ')'; if (dark) g.fillRect(0, 0, TILE, TILE);
+    g.restore();
+  };
+  const t = TEX[type], h = r / 2;
+  face(t[0], [cx - r, cy - h], [r, -h], [r, h], 0);
+  face(t[1], [cx - r, cy - h], [r, h], [0, r], 0.18);
+  face(t[1], [cx, cy], [r, -h], [0, r], 0.35);
+}
+function drawRightHand(x, w, off) {
+  if (!hand) return;
+  const at = cursor || handPoint(hand, 9), item = ITEMS[selected], size = H * 0.1;
+  const tip = drawBoxArm(x, w, off, at);
+  // Əşya qolun ucunda
+  if (item.tool) icon(item, tip[0] - size * 1.25, tip[1] - size * 0.9, size * 1.5);
+  else if (inv[item.block] > 0) drawCube(tip[0] - size * 0.65, tip[1] + size * 0.15, size * 0.42, item.block);
+  if (cursor && gesture === 'point') {
+    g.fillStyle = '#7dff6b'; g.beginPath(); g.arc(tip[0], tip[1], 4, 0, 6.283); g.fill();
+    const ring = slotAt(cursor) >= 0 ? press : still;
+    if (ring > 0) { g.strokeStyle = '#7dff6b'; g.lineWidth = 4; g.beginPath(); g.arc(tip[0], tip[1], 15, -1.57, -1.57 + 6.283 * Math.min(ring, 1)); g.stroke(); }
+  }
+}
+// Sol qol və üstündəki menyu
+function drawArm(x) {
+  if (!panelVisible()) return;
+  const list = slots(), s = list[0].s;
+  g.save(); g.translate(x + panel.x, panel.y); g.rotate(panel.a);
+  // Sol qol da paralelepipeddir: ön üz (menyu), yan üz və uc
+  const face = (color, pts) => {
+    g.fillStyle = color; g.strokeStyle = 'rgba(0,0,0,.35)'; g.lineWidth = 1.5;
+    g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(p[0] * s, p[1] * s) : g.moveTo(p[0] * s, p[1] * s)); g.closePath(); g.fill(); g.stroke();
+  };
+  const far = H * 1.5 / s;
+  for (const [from, to, front, side] of [[-3.5, 2.75, '#dea67c', '#a97a58'], [2.75, far, '#34808f', '#255c68']]) {
+    face(front, [[-1.2, from], [1.2, from], [1.2, to], [-1.2, to]]);
+    face(side, [[-1.2, from], [-1.75, from - 0.4], [-1.75, to - 0.4], [-1.2, to]]);
+  }
+  face('#f0bd93', [[-1.2, -3.5], [1.2, -3.5], [0.65, -3.9], [-1.75, -3.9]]);
+  const over = cursor ? slotAt(cursor) : -1;
+  list.forEach((r, i) => {
+    const it = ITEMS[i];
+    g.fillStyle = i === selected ? 'rgba(255,204,51,.95)' : 'rgba(20,20,20,.65)'; g.fillRect(r.x + 1, r.y + 1, s - 2, s - 2);
+    icon(it, r.x + 1, r.y + 1, s - 2);
+    if (it.block) { g.fillStyle = '#fff'; g.font = 'bold ' + s * 0.3 + 'px system-ui'; g.textAlign = 'right'; g.textBaseline = 'bottom'; g.fillText(inv[it.block] || 0, r.x + s - 3, r.y + s - 2); }
+    if (over === i) { g.strokeStyle = '#7dff6b'; g.lineWidth = 3; g.strokeRect(r.x + 1, r.y + 1, s - 2, s - 2); }
+  });
+  g.restore();
+}
+function drawHud(x, w, off) {
+  const cx = x + w / 2, size = Math.max(11, Math.round(Math.min(w, H) * 0.037));
+  g.save(); g.beginPath(); g.rect(x, 0, w, H); g.clip();
+  if (hurtTime > 1.2) { g.fillStyle = 'rgba(220,30,30,.25)'; g.fillRect(x, 0, w, H); }
+  // Barmağın və ya yumruğun altındakı yer
+  if (target && target.block) {
+    wireCube(target.block, x, w, off, 'rgba(255,255,255,.9)', target.prev);
+    if (gesture === 'point' && ITEMS[selected].block && canPlace(target)) wireCube(target.prev, x, w, off, '#7dff6b');
+  }
+  drawArm(x);
+  drawRightHand(x, w, off);
+  text('♥'.repeat(Math.max(0, health)), cx, H * 0.12, size * 1.2, '#ff3b4e');
+  const village = Math.round(villageDist(player.x, player.z));
+  text((village < 15 ? 'Kənddəsən' : 'Kənd: ' + village + ' blok') + '   Buğda: ' + wheat, cx, H * 0.06, size);
+  if (footLinked) text(now < footUntil ? '👣 Yeriyirsən' : '👣 Qoşulub', cx, H * 0.18, size);
+  else text('👣 Ayaq kodu: ' + code, cx, H * 0.18, size);
+  const status = handStatus || (noteTime > 0 ? note : '');
+  if (status) text(status, cx, H * 0.24, size);
+  g.restore();
+}
+
+// Telefon çatdıra bilmirsə ayırdetməni azalt, çatdırırsa artır
+let frames = 0, fpsStart = 0;
+function adapt(t) {
+  if (++frames < 90) return;
+  const fps = frames * 1000 / (t - fpsStart); frames = 0; fpsStart = t;
+  const max = Math.min(window.devicePixelRatio || 1, 3);
+  if (fps < 30 && scale > 1) { scale = Math.max(1, scale - 0.3); resize(); }
+  else if (fps > 55 && scale < max) { scale = Math.min(max, scale + 0.2); resize(); }
+}
+function frame(t) {
+  const dt = Math.max(0, Math.min((t - last) / 1000, 0.05)); last = t;
+  if (running) {
+    now += dt;
+    const m = cameraMatrix();
+    try { detectHand(); } catch (e) { tracker = null; hand = null; leftHand = null; handStatus = 'Əl tanıma dayandı, səhifəni yenilə'; }
+    update(dt, m); render(m); adapt(t);
+  }
+  requestAnimationFrame(frame);
+}
+function resize() {
+  W = innerWidth; H = innerHeight;
+  for (const c of [glCanvas, hudCanvas]) { c.style.width = W + 'px'; c.style.height = H + 'px'; }
+  glCanvas.width = Math.round(W * scale); glCanvas.height = Math.round(H * scale);
+  const d = Math.min(window.devicePixelRatio || 1, 2);
+  hudCanvas.width = W * d; hudCanvas.height = H * d; g.setTransform(d, 0, 0, d, 0, 0);
+}
+addEventListener('resize', resize);
+addEventListener('orientationchange', () => { yaw0 = null; });
+function onOrientation(e) {
+  if (e.alpha !== null && e.beta !== null) sensor = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
+}
+
+const msg = document.getElementById('msg');
+async function begin(useVR) {
+  stereo = useVR;
+  try {
+    const D = window.DeviceOrientationEvent;
+    if (D && D.requestPermission) await D.requestPermission();
+  } catch (e) {}
+  addEventListener('deviceorientation', onOrientation);
+  if (useVR) {
+    try { await document.documentElement.requestFullscreen(); } catch (e) {}
+    try { await screen.orientation.lock('landscape'); } catch (e) {}
+    try { await navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+  msg.textContent = 'Kamera açılır...';
+  try { await startCamera(); }
+  catch (e) {
+    msg.textContent = 'Kamera açılmadı. Səhifəni https ünvanından açın və kameraya icazə verin.';
+    return;
+  }
+  document.getElementById('menu').style.display = 'none';
+  yaw0 = null; resize(); running = true;
+  if (!tracker) loadTracker()
+    .then(() => { handStatus = ''; })
+    .catch(() => { handStatus = 'Əl tanıma yüklənmədi, səhifəni yenilə'; });
+}
+
+// Sensor yoxdursa barmaqla ətrafa bax
+let drag = null;
+hudCanvas.addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; });
+addEventListener('pointerup', () => { drag = null; });
+addEventListener('pointermove', e => {
+  if (!drag) return;
+  dragYaw += (e.clientX - drag[0]) * 0.004;
+  dragPitch = Math.max(-1.4, Math.min(1.4, dragPitch + (e.clientY - drag[1]) * 0.004));
+  drag = [e.clientX, e.clientY];
+});
+
+try {
+  if (!gl) throw Error('WebGL2 yoxdur');
+  scale = Math.min(window.devicePixelRatio || 1, 2);
+  makeTextures(); initGL(); buildModels(); newWorld(false); resize();
+  document.getElementById('vr').onclick = () => begin(true);
+  document.getElementById('flat').onclick = () => begin(false);
+  document.getElementById('reset').onclick = () => { newWorld(true); save(); msg.textContent = 'Yeni dünya hazırdır'; };
+  requestAnimationFrame(frame);
+  listenFeet();
+} catch (e) {
+  msg.textContent = 'Oyun başlamadı: ' + e.message;
+}
+</script>
+</body>
+</html>
